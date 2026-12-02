@@ -14,7 +14,7 @@ try {
   if (-not $Target -or -not (Test-Path (Join-Path $Target 'server.cjs'))) { throw '指定先に server.cjs がありません。新しいフォルダーではなく、現在使っているフォルダーを指定してください。' }
   $destination = (Resolve-Path -LiteralPath $Target).Path
   if ($destination -eq $PSScriptRoot) { throw '更新ZIPは、現在のサーバーとは別のフォルダーへ展開してください。' }
-  $files = @('server.cjs', 'admin.html', 'reports.cjs', 'report-catalog.cjs', 'xlsx.cjs', 'admin-state.cjs')
+  $files = @('server.cjs', 'admin.html', 'reports.cjs', 'report-catalog.cjs', 'xlsx.cjs', 'admin-state.cjs', 'imports.cjs')
   foreach ($name in $files) { if (-not (Test-Path (Join-Path $PSScriptRoot $name))) { throw "更新用の $name がありません。ZIPをすべて展開してください。" } }
   $backupFolder = Join-Path $destination ('.ddl-admin-backups\' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
   New-Item -ItemType Directory -Path $backupFolder -Force | Out-Null

@@ -5,6 +5,7 @@ const fs = require('node:fs/promises');
 const { randomUUID } = require('node:crypto');
 const os = require('node:os');
 const reports = require('./reports.cjs');
+const imports = require('./imports.cjs');
 const { readState, applyState, changeState } = require('./admin-state.cjs');
 
 const FILE_RE = /^(\d{4})_(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z)_([0-9a-f-]{36})\.json$/i;
@@ -44,18 +45,19 @@ function parseRoster(buffer) {
     text = new TextDecoder('shift_jis', { fatal: true }).decode(buffer);
   }
   const rows = csvRows(text.replace(/^\ufeff/, ''));
-  const entries = new Map(), duplicates = new Set();
+  const entries = new Map(), duplicates = new Set(), students = [];
   for (let index = 0; index < rows.length; index++) {
     const [rawCode, rawName] = rows[index];
     const code = (rawCode || '').trim();
     const name = (rawName || '').trim().replace(/[\s\u3000]+/gu, ' ');
     if (index === 0 && /^(?:4桁番号|受験番号|番号|studentCode)$/i.test(code)) continue;
     if (!/^\d{4}$/.test(code) || !name) throw new Error(`名簿の${index + 1}行目を確認してください（A列は4桁、B列は氏名）。`);
+    students.push({ studentCode: code, rosterName: name });
     if (entries.has(code)) duplicates.add(code);
     else entries.set(code, name);
   }
   if (!entries.size) throw new Error('名簿に生徒の行がありません。');
-  return { entries, duplicates };
+  return { entries, duplicates, students };
 }
 
 const compareName = value => value.normalize('NFKC').replace(/[\s\u3000]+/gu, '');
@@ -72,12 +74,12 @@ async function readRoster(rosterFile) {
     // ごく大きなファイルの読み込みや誤指定を防ぐ。
     const stat = await fs.stat(actualFile);
     if (stat.size > 2 * 1024 * 1024) throw new Error('名簿が2 MiBを超えています。');
-    const { entries, duplicates } = parseRoster(await fs.readFile(actualFile));
-    return { meta: { status: 'ready', path: actualFile, count: entries.size, duplicateCount: duplicates.size }, entries, duplicates };
+    const { entries, duplicates, students } = parseRoster(await fs.readFile(actualFile));
+    return { meta: { status: 'ready', path: actualFile, count: entries.size, rowCount: students.length, duplicateCount: duplicates.size }, entries, duplicates, students };
   } catch (error) {
     const missing = error.code === 'ENOENT';
     return { meta: { status: missing ? 'missing' : 'invalid', path: rosterFile, count: 0, duplicateCount: 0,
-      message: missing ? '名簿ファイルが見つかりません。' : `名簿を読み込めません: ${error.message}` }, entries: new Map(), duplicates: new Set() };
+      message: missing ? '名簿ファイルが見つかりません。' : `名簿を読み込めません: ${error.message}` }, entries: new Map(), duplicates: new Set(), students: [] };
   }
 }
 
@@ -100,7 +102,7 @@ async function listRecords(dataDir) {
     const match = FILE_RE.exec(name);
     if (!match) continue;
     try {
-      const value = JSON.parse(await fs.readFile(path.join(dataDir, name), 'utf8'));
+      const value = imports.decodeJson(await fs.readFile(path.join(dataDir, name)));
       if (value.version !== 6 || value.studentCode !== match[1]) throw new Error('Unexpected record');
       const summary = value.summary ?? {};
       const perspective = summary.perspective ?? {};
@@ -108,6 +110,7 @@ async function listRecords(dataDir) {
       const areas = Array.isArray(summary.areas) ? summary.areas : [];
       const digital = areas.find(item => item.area === 'デジタル');
       const data = areas.find(item => item.area === 'データ活用');
+      const imported = await imports.readReceipt(dataDir, match[3]);
       records.push({
         file: name, studentCode: value.studentCode, studentName, receivedAt: match[2].replace(/^(\d{4}-\d\d-\d\d)T(\d\d)-(\d\d)-(\d\d)-(\d{3})Z$/, '$1T$2:$3:$4.$5Z'),
         receiptId: match[3], exportedAt: value.exportedAt,
@@ -118,11 +121,12 @@ async function listRecords(dataDir) {
         completedLessons: summary.completedLessons ?? null, lessonCount: summary.lessonCount ?? null,
         examCount: Array.isArray(value.exams) ? value.exams.length : 0,
         exams: Array.isArray(value.exams) ? value.exams.map(exam => ({ area: exam.area, kind: exam.kind, setId: exam.setId, score: exam.score, max: exam.max, rate: exam.rate, finishedAt: exam.finishedAt })) : [],
-        report: reports.enrich(value)
+        report: reports.enrich(value),
+        imported: !!imported, originalFileName: imported?.originalName || '', orderAt: imported?.orderAt || null
       });
     } catch { skipped += 1; }
   }
-  records.sort((a, b) => b.receivedAt.localeCompare(a.receivedAt) || b.file.localeCompare(a.file));
+  records.sort((a, b) => (b.orderAt || b.receivedAt).localeCompare(a.orderAt || a.receivedAt) || Number(a.imported) - Number(b.imported) || b.receivedAt.localeCompare(a.receivedAt) || b.file.localeCompare(a.file));
   return { records, skipped };
 }
 
@@ -148,6 +152,28 @@ function examsCsv(records) {
 
 function rosterLabel(status) {
   return ({ matched: '一致', name_mismatch: '氏名不一致', number_missing: '番号が名簿にない', name_missing: '提出に名前なし', duplicate: '名簿で番号重複', unavailable: '照合不可' })[status] || '照合不可';
+}
+
+function rosterOverview(roster, records, archivedRecords) {
+  const byCode = new Map(), archived = new Map();
+  for (const r of records) { if (!byCode.has(r.studentCode)) byCode.set(r.studentCode, []); byCode.get(r.studentCode).push(r); }
+  for (const r of archivedRecords) archived.set(r.studentCode, (archived.get(r.studentCode) || 0) + 1);
+  const students = roster.students.map((student, index) => {
+    const submitted = byCode.get(student.studentCode) || [], latest = submitted[0], duplicate = roster.duplicates.has(student.studentCode);
+    return { ...student, index, submissionStatus: latest ? 'submitted' : 'missing', submissionCount: submitted.length, needsReview: !!latest && (duplicate || !latest.studentName || compareName(latest.studentName) !== compareName(student.rosterName)),
+      duplicate, submittedName: latest?.studentName || '', receivedAt: latest?.receivedAt || null, exportedAt: latest?.exportedAt || null,
+      latestFile: latest?.file || null, totalScore: latest?.totalScore ?? null, totalMax: latest?.totalMax ?? null,
+      imported: latest?.imported || false, archivedCount: archived.get(student.studentCode) || 0 };
+  }).sort((a, b) => a.studentCode.localeCompare(b.studentCode) || a.index - b.index);
+  return { rosterStudents: students, rosterSummary: { total: students.length, submitted: students.filter(s => s.submissionStatus === 'submitted').length,
+    missing: students.filter(s => s.submissionStatus === 'missing').length, needsReview: students.filter(s => s.needsReview).length,
+    outsideRoster: [...byCode.keys()].filter(code => !roster.entries.has(code)).length } };
+}
+
+function filterRoster(students, params) {
+  const term = (params.get('q') || '').trim(), cls = params.get('class') || '', status = params.get('status') || '';
+  return students.filter(s => (!term || [s.studentCode, s.rosterName, s.submittedName].some(v => v.includes(term))) && (!cls || s.studentCode.slice(0, 2) === cls)
+    && (!status || (status === 'review' ? s.needsReview : s.submissionStatus === status)));
 }
 
 function lanAddresses(interfaces) {
@@ -176,7 +202,8 @@ function createServer({ dataDir = path.join(__dirname, 'data'), rosterFile = DEF
   async function readManaged() {
     const result = await listRecords(dataDir), state = await readState(dataDir), roster = await readRoster(rosterFile);
     const all = applyState(result.records, state).map(r => matchRoster(r, roster));
-    return { ...result, records: all.filter(r => !r.archivedAt), archivedRecords: all.filter(r => r.archivedAt), roster: roster.meta };
+    const records = all.filter(r => !r.archivedAt), archivedRecords = all.filter(r => r.archivedAt);
+    return { ...result, records, archivedRecords, roster: roster.meta, ...rosterOverview(roster, records, archivedRecords) };
   }
   const server = http.createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -191,6 +218,20 @@ function createServer({ dataDir = path.join(__dirname, 'data'), rosterFile = DEF
       const localHost = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i.test(req.headers.host || '');
       if (!localPeer || !localHost) return reply(403, { ok: false, error: 'Administration is available on the server PC only' });
       if (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`) return reply(403, { ok: false, error: 'Invalid origin' });
+      if (['/api/admin/import', '/api/admin/import/preview'].includes(req.url) && req.method === 'POST') {
+        if (req.headers.origin !== `http://${req.headers.host}` || req.headers['x-ddl-admin'] !== adminToken) return reply(403, { ok: false, error: '管理画面を開き直して操作してください。' });
+        if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) return reply(415, { ok: false, error: 'application/json required' });
+        if (req.headers['content-encoding'] && req.headers['content-encoding'].toLowerCase() !== 'identity') return reply(415, { ok: false, error: 'Compressed requests are not supported' });
+        try {
+          const chunks = []; let length = 0;
+          for await (const chunk of req) { length += chunk.length; if (length > MAX_BYTES) { req.resume(); return reply(413, { ok: false, error: '1ファイルは2 MiBまでです。このファイルは取り込んでいません。' }); } chunks.push(chunk); }
+          let originalName = '';
+          try { originalName = decodeURIComponent(req.headers['x-ddl-file-name'] || ''); } catch { /* 保存名は受信側で発行する */ }
+          const options = { bytes: Buffer.concat(chunks), dataDir, validRecord, filePattern: FILE_RE, readManaged, originalName };
+          if (req.url.endsWith('/preview')) { const result = await imports.inspect(options); return reply(200, { ok: true, ...result.preview }); }
+          return reply(200, await imports.importRecord(options));
+        } catch (error) { console.error('Admin import failed:', error.code || error.status || error.name); return reply(error.status || 500, { ok: false, error: error.status ? error.message : '取り込みを完了できませんでした。既存の提出は変更していません。再実行すると保存済みの同一データはスキップします。' }); }
+      }
       const mutation = /^\/api\/admin\/records\/(edit|archive|restore)$/.exec(req.url);
       if (mutation && req.method === 'POST') {
         if (req.headers.origin !== `http://${req.headers.host}` || req.headers['x-ddl-admin'] !== adminToken) return reply(403, { ok: false, error: '管理画面を開き直して操作してください。' });
@@ -250,6 +291,15 @@ function createServer({ dataDir = path.join(__dirname, 'data'), rosterFile = DEF
         }
         if (req.url === '/api/admin/network') return reply(200, { ok: true, addresses: lanAddresses(), port: server.address()?.port ?? null });
         const reportUrl = new URL(req.url, 'http://localhost');
+        if (reportUrl.pathname === '/api/admin/roster.xlsx') {
+          const result = await readManaged();
+          if (result.roster.status !== 'ready') return reply(409, { ok: false, error: '名簿を読み込んでから出力してください。' });
+          const students = filterRoster(result.rosterStudents, reportUrl.searchParams);
+          const { workbook } = require('./xlsx.cjs');
+          const body = workbook([{ name: '提出状況', rows: [['出席番号', 'クラス', '名簿の名前', '提出状況', '提出された名前', '要確認', '提出件数', '最新結果の受信日時(UTC)', '最新結果のJSON作成日時', '最新結果の総合点', '満点', '取込方法', 'ごみ箱件数', '保存ファイル'], ...students.map(s => [s.studentCode, /^[1-9][1-9]\d{2}$/.test(s.studentCode) ? `${s.studentCode[0]}年${s.studentCode[1]}組` : 'その他', s.rosterName, s.submissionStatus === 'submitted' ? '提出済' : '未提出', s.submittedName, s.needsReview ? '要確認' : '', s.submissionCount, s.receivedAt, s.exportedAt, s.totalScore, s.totalMax, s.latestFile ? s.imported ? '手動取込' : 'JSON送信' : '', s.archivedCount, s.latestFile])] }, { name: '出力条件', rows: [['項目', '内容'], ['クラス', reportUrl.searchParams.get('class') || 'すべて'], ['検索', reportUrl.searchParams.get('q') || '指定なし'], ['提出状況', reportUrl.searchParams.get('status') || '全員'], ['判定', '有効な提出の番号と名簿を照合。氏名不一致・名前なし・名簿番号重複は要確認。ごみ箱は提出数に含めない。'], ['最新', '手動取込はJSON作成日時を基準に並べ、同じ日時の既存受信を優先。既存JSONは変更しない。']] }]);
+          res.writeHead(200, { 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'Content-Disposition': 'attachment; filename="ddl1-roster.xlsx"' });
+          return res.end(body);
+        }
         if (['/api/admin/grades.xlsx', '/api/admin/surveys.xlsx'].includes(reportUrl.pathname)) {
           const result = await readManaged();
           const selected = reports.filterRecords(result.records, reportUrl.searchParams);
